@@ -1,0 +1,16 @@
+# Python dependencies for CI/CD test evaluation scripts
+# Install with: pip install -r requirements.txt
+
+# No external dependencies required!
+# All scripts use Python standard library only:
+# - json: For parsing JSON reports
+# - xml.etree.ElementTree: For parsing JUnit XML and JaCoCo XML
+# - pathlib: For file path handling
+# - datetime: For timestamps
+# - os, sys: For system operations
+# - typing: For type hints
+# - glob: For file pattern matching
+
+# This file is included for consistency and future extensibility
+# If you need to add dependencies later, add them here
+

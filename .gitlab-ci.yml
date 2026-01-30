@@ -1,0 +1,320 @@
+# GitLab CI/CD Pipeline for SQ DevOps Assignment
+# Validates student test implementations and enforces:
+# - 50 points minimum score
+# - 40% minimum overall test coverage
+
+variables:
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+  GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle"
+
+stages:
+  - build
+  - test
+  - evaluate
+
+# Cache configuration for faster builds
+cache:
+  key:
+    files:
+      - backend/gradle/wrapper/gradle-wrapper.properties
+      - frontend/package-lock.json
+  paths:
+    - backend/.gradle/wrapper
+    - backend/.gradle/caches
+    - frontend/node_modules
+
+###############################################################################
+# BUILD STAGE
+###############################################################################
+
+build-backend:
+  stage: build
+  image: gradle:8-jdk21
+  script:
+    - cd backend
+    - ./gradlew build -x test --no-daemon
+  artifacts:
+    paths:
+      - backend/build/libs/*.jar
+    expire_in: 1 hour
+  cache:
+    key: gradle-cache
+    paths:
+      - backend/.gradle/wrapper
+      - backend/.gradle/caches
+
+build-frontend:
+  stage: build
+  image: node:18
+  script:
+    - cd frontend
+    - npm ci
+    - npm run build
+  artifacts:
+    paths:
+      - frontend/dist
+    expire_in: 1 hour
+  cache:
+    key: npm-cache
+    paths:
+      - frontend/node_modules
+
+###############################################################################
+# BACKEND TESTING STAGE
+###############################################################################
+
+backend-tests:
+  stage: test
+  image: gradle:8-jdk21
+  dependencies:
+    - build-backend
+  script:
+    - cd backend
+    - echo "Running backend unit and integration tests..."
+    - ./gradlew test jacocoTestReport --no-daemon || EXIT_CODE=$?
+    - echo "Tests completed with exit code ${EXIT_CODE:-0}"
+    - |
+      if [ -d "build/test-results/test" ]; then
+        echo "=== Backend Test Summary ==="
+        find build/test-results/test -name "*.xml" -exec echo "Found test result: {}" \;
+        TOTAL_TESTS=$(find build/test-results/test -name "*.xml" -exec grep -o 'tests="[0-9]*"' {} \; | cut -d'"' -f2 | awk '{s+=$1} END {print s}')
+        FAILED_TESTS=$(find build/test-results/test -name "*.xml" -exec grep -o 'failures="[0-9]*"' {} \; | cut -d'"' -f2 | awk '{s+=$1} END {print s}')
+        echo "Total tests: ${TOTAL_TESTS:-0}"
+        echo "Failed tests: ${FAILED_TESTS:-0}"
+      fi
+    - |
+      if [ -f "build/reports/jacoco/test/jacocoTestReport.xml" ]; then
+        echo "=== Backend Coverage Summary ==="
+        LINE_COVERAGE=$(grep -oP 'type="LINE".*?missed="\K[0-9]+' build/reports/jacoco/test/jacocoTestReport.xml | head -1)
+        LINE_COVERED=$(grep -oP 'type="LINE".*?covered="\K[0-9]+' build/reports/jacoco/test/jacocoTestReport.xml | head -1)
+        if [ -n "$LINE_COVERAGE" ] && [ -n "$LINE_COVERED" ]; then
+          TOTAL_LINES=$((LINE_COVERAGE + LINE_COVERED))
+          if [ $TOTAL_LINES -gt 0 ]; then
+            COVERAGE_PCT=$(awk "BEGIN {printf \"%.2f\", ($LINE_COVERED / $TOTAL_LINES) * 100}")
+            echo "Line coverage: $COVERAGE_PCT%"
+          fi
+        fi
+      fi
+    - exit ${EXIT_CODE:-0}
+  artifacts:
+    when: always
+    paths:
+      - backend/build/test-results/
+      - backend/build/reports/jacoco/
+      - backend/build/reports/tests/
+    reports:
+      junit: backend/build/test-results/test/*.xml
+    expire_in: 90 days
+  cache:
+    key: gradle-cache
+    paths:
+      - backend/.gradle/wrapper
+      - backend/.gradle/caches
+    policy: pull
+  allow_failure: true
+
+###############################################################################
+# FRONTEND TESTING STAGE
+###############################################################################
+
+frontend-unit-integration-tests:
+  stage: test
+  image: node:18
+  dependencies:
+    - build-frontend
+  script:
+    - cd frontend
+    - echo "Running frontend unit and integration tests..."
+    - npm run test:coverage -- --ci --maxWorkers=2 || EXIT_CODE=$?
+    - echo "Tests completed with exit code ${EXIT_CODE:-0}"
+    - |
+      if [ -f "coverage/coverage-summary.json" ]; then
+        echo "=== Frontend Coverage Summary ==="
+        if command -v jq &> /dev/null; then
+          LINE_PCT=$(jq -r '.total.lines.pct' coverage/coverage-summary.json)
+          BRANCH_PCT=$(jq -r '.total.branches.pct' coverage/coverage-summary.json)
+          echo "Line coverage: ${LINE_PCT}%"
+          echo "Branch coverage: ${BRANCH_PCT}%"
+        else
+          cat coverage/coverage-summary.json
+        fi
+      fi
+    - exit ${EXIT_CODE:-0}
+  artifacts:
+    when: always
+    paths:
+      - frontend/coverage/
+      - frontend/test-results/
+    reports:
+      junit: frontend/test-results/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: frontend/coverage/cobertura-coverage.xml
+    expire_in: 90 days
+  cache:
+    key: npm-cache
+    paths:
+      - frontend/node_modules
+    policy: pull
+  allow_failure: true
+
+###############################################################################
+# E2E TESTING STAGE
+###############################################################################
+
+e2e-tests:
+  stage: test
+  image: mcr.microsoft.com/playwright:v1.55.1
+  dependencies: []
+  variables:
+    GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+    CI: "true"
+  before_script:
+    # Install Java for backend
+    - apt-get update && apt-get install -y openjdk-21-jdk-headless curl
+    # Make gradlew executable
+    - chmod +x backend/gradlew
+    # Install frontend dependencies
+    - cd frontend && npm ci && cd ..
+  script:
+    # Start backend server
+    - echo "Starting backend server..."
+    - cd backend
+    - nohup ./gradlew bootRun > backend.log 2>&1 &
+    - BACKEND_PID=$!
+    - echo "Backend server started with PID $BACKEND_PID"
+    - cd ..
+    
+    # Wait for backend to be ready
+    - echo "Waiting for backend to be ready..."
+    - |
+      for i in {1..60}; do
+        if curl -s http://localhost:8080/actuator/health > /dev/null 2>&1 || curl -s http://localhost:8080 > /dev/null 2>&1; then
+          echo "Backend is ready!"
+          break
+        fi
+        echo "Waiting for backend... ($i/60)"
+        sleep 5
+      done
+    
+    # Start frontend server
+    - echo "Starting frontend server..."
+    - cd frontend
+    - nohup npm run dev > frontend.log 2>&1 &
+    - FRONTEND_PID=$!
+    - echo "Frontend server started with PID $FRONTEND_PID"
+    
+    # Wait for frontend to be ready
+    - echo "Waiting for frontend to be ready..."
+    - |
+      for i in {1..36}; do
+        if curl -s http://localhost:3000 > /dev/null 2>&1; then
+          echo "Frontend is ready!"
+          break
+        fi
+        echo "Waiting for frontend... ($i/36)"
+        sleep 5
+      done
+    
+    # Run E2E tests
+    - echo "Running E2E tests..."
+    - npx playwright test || EXIT_CODE=$?
+    - echo "E2E tests completed with exit code ${EXIT_CODE:-0}"
+    
+    # Display logs if tests failed
+    - |
+      if [ "${EXIT_CODE:-0}" -ne 0 ]; then
+        echo "=== Backend Logs ==="
+        cat backend.log || echo "No backend logs available"
+        echo ""
+        echo "=== Frontend Logs ==="
+        cat frontend.log || echo "No frontend logs available"
+      fi
+    
+    # Display test summary
+    - |
+      if [ -d "playwright-report" ]; then
+        echo "=== E2E Test Summary ==="
+        if [ -f "playwright-report/results.json" ]; then
+          cat playwright-report/results.json
+        fi
+      fi
+    
+    # Cleanup: Kill servers
+    - echo "Stopping servers..."
+    - kill $FRONTEND_PID || true
+    - kill $BACKEND_PID || true
+    - cd ..
+    
+    - exit ${EXIT_CODE:-0}
+  artifacts:
+    when: always
+    paths:
+      - frontend/playwright-report/
+      - frontend/test-results/
+    expire_in: 90 days
+  allow_failure: true
+  only:
+    - main
+    - merge_requests
+    - tags
+
+###############################################################################
+# EVALUATION STAGE
+###############################################################################
+
+evaluate-submission:
+  stage: evaluate
+  image: python:3.11-slim
+  dependencies:
+    - backend-tests
+    - frontend-unit-integration-tests
+    - e2e-tests
+  before_script:
+    - pip install --no-cache-dir -r scripts/requirements.txt
+  script:
+    - echo "=== Parsing Test Reports ==="
+    - python scripts/parse-reports.py
+    - echo ""
+    - echo "=== Evaluating Submission ==="
+    - python scripts/evaluate-tests.py
+    - echo ""
+    - echo "=== Generating Detailed Report ==="
+    - python scripts/generate-report.py
+    - echo ""
+    - |
+      if [ -f "test-results/summary.json" ]; then
+        echo "=== Final Results ==="
+        PASSING=$(python -c "import json; data=json.load(open('test-results/summary.json')); print(data['passing'])")
+        SCORE=$(python -c "import json; data=json.load(open('test-results/summary.json')); print(data['score'])")
+        COVERAGE=$(python -c "import json; data=json.load(open('test-results/summary.json')); print(data['overall_coverage'])")
+        SCORE_PASSED=$(python -c "import json; data=json.load(open('test-results/summary.json')); print(data.get('score_passed', False))")
+        COVERAGE_PASSED=$(python -c "import json; data=json.load(open('test-results/summary.json')); print(data.get('coverage_passed', False))")
+        echo "Score: $SCORE/100"
+        echo "Coverage: ${COVERAGE}%"
+        echo "Status: $([ "$PASSING" = "True" ] && echo 'PASSED ✓' || echo 'FAILED ✗')"
+        echo ""
+        if [ "$PASSING" = "True" ]; then
+          echo "🎉 Congratulations! You have passed the assignment!"
+          echo "   Score: $SCORE/100 (≥50 required) ✓"
+          echo "   Coverage: ${COVERAGE}% (≥40% required) ✓"
+          exit 0
+        else
+          echo "❌ Assignment not yet complete. To pass you need BOTH:"
+          echo "   • Score: $SCORE/100 (≥50 required) $([ "$SCORE_PASSED" = "True" ] && echo '✓' || echo '✗')"
+          echo "   • Coverage: ${COVERAGE}% (≥40% required) $([ "$COVERAGE_PASSED" = "True" ] && echo '✓' || echo '✗')"
+          echo ""
+          echo "📊 Download the detailed report from artifacts for more information."
+          exit 1
+        fi
+      else
+        echo "❌ Error: Could not generate evaluation results."
+        exit 1
+      fi
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    reports:
+      dotenv: test-results/score.env
+    expire_in: 90 days
